@@ -91,7 +91,34 @@ router.get('/anime/info/:id', async (req, res) => {
   try {
     const provider = getProvider(req);
     console.log(`Getting info for "${id}" using ${provider.name}`);
-    const info = await provider.fetchAnimeInfo(id);
+
+    let info;
+    try {
+      info = await provider.fetchAnimeInfo(id);
+    } catch (err) {
+      if (provider.name === 'AnimeKai') {
+        console.log(`AnimeKai failed (${err.message}), trying hianime fallback...`);
+        try {
+          // Clean ID for search (remove suffix like -w8v8 and hyphens)
+          // e.g., "anime-name-w4v5" -> "anime name"
+          const searchQuery = id.replace(/-w\d+v\d+$/, '').replace(/-/g, ' ');
+          const searchResults = await providers.hianime.search(searchQuery);
+
+          if (searchResults.results?.length > 0) {
+            info = await providers.hianime.fetchAnimeInfo(searchResults.results[0].id);
+            console.log(`Fallback successful using hianime: ${info.title} (${info.id})`);
+          } else {
+            throw err; // No results found, throw original error
+          }
+        } catch (fallbackErr) {
+          console.error('Fallback failed:', fallbackErr);
+          throw err; // Throw original error if fallback fails
+        }
+      } else {
+        throw err;
+      }
+    }
+
     console.log(`Found anime: ${info.title}, episodes: ${info.episodes?.length || 0}`);
 
     res.json(info);

@@ -8,7 +8,8 @@ export async function searchAnime() {
     const query = elements.searchInput.value.trim();
     if (!query) return;
 
-    elements.animeResults.innerHTML = '<div class="spinner"></div>';
+    renderSkeletons();
+    // elements.animeResults.innerHTML = '<div class="spinner"></div>';
     showSearchResults();
 
     // Show 'Results' button explicitly during search
@@ -29,7 +30,8 @@ export async function searchAnime() {
 }
 
 export async function loadRecentEpisodes() {
-    elements.animeResults.innerHTML = '<div class="spinner"></div>';
+    renderSkeletons();
+    // elements.animeResults.innerHTML = '<div class="spinner"></div>';
     showSearchResults();
 
     try {
@@ -44,17 +46,83 @@ export async function loadRecentEpisodes() {
 }
 
 export async function loadTopAiring() {
-    elements.animeResults.innerHTML = '<div class="spinner"></div>';
+    renderSkeletons();
+    // elements.animeResults.innerHTML = '<div class="spinner"></div>';
     showSearchResults();
 
     try {
         const response = await fetch(`/api/anime/top-airing?provider=${state.provider}`);
         const data = await response.json();
+        if (data.results && data.results.length > 0) {
+            updateHeroSection(data.results[0]);
+        }
         displayAnimeResults(data.results || []);
         injectContinueWatching(); // Inject after display
     } catch (error) {
         console.error('Top airing error:', error);
         elements.animeResults.innerHTML = '<p class="placeholder-text">Failed to load. Try again.</p>';
+        document.getElementById('hero-section').classList.add('hidden');
+    }
+}
+
+function renderSkeletons() {
+    const container = elements.animeResults;
+    container.innerHTML = '';
+
+    // Create skeleton grid
+    for (let i = 0; i < 12; i++) {
+        const card = document.createElement('div');
+        card.className = 'anime-card skeleton-card';
+
+        const img = document.createElement('div');
+        img.className = 'skeleton skeleton-img';
+
+        const text1 = document.createElement('div');
+        text1.className = 'skeleton skeleton-text';
+
+        const text2 = document.createElement('div');
+        text2.className = 'skeleton skeleton-text short';
+
+        card.appendChild(img);
+        card.appendChild(text1);
+        card.appendChild(text2);
+        container.appendChild(card);
+    }
+}
+
+function updateHeroSection(anime) {
+    const hero = document.getElementById('hero-section');
+    if (!anime || !hero) return;
+
+    // Only show hero on "Top" view
+    hero.classList.remove('hidden');
+
+    // Set background
+    console.log('Hero Debug:', anime);
+    const bgUrl = proxyImage(anime.cover || anime.image);
+    hero.style.backgroundImage = `url('${bgUrl}')`;
+
+    const title = hero.querySelector('.hero-title');
+    if (title) title.textContent = anime.title.english || anime.title.userPreferred || anime.title;
+
+    const badge = hero.querySelector('.hero-badge');
+    if (badge) badge.textContent = anime.type || 'Featured';
+
+    const meta = hero.querySelector('.hero-meta');
+    if (meta) {
+        const episodeCount = anime.totalEpisodes ? `• ${anime.totalEpisodes} Eps` : '';
+        meta.innerHTML = `${anime.releaseDate || ''} ${episodeCount}`;
+    }
+
+    const playBtn = document.getElementById('hero-play-btn');
+    if (playBtn) {
+        // Clone to remove old listeners
+        const newBtn = playBtn.cloneNode(true);
+        playBtn.parentNode.replaceChild(newBtn, playBtn);
+
+        newBtn.addEventListener('click', () => {
+            loadAnimeDetails(anime.id);
+        });
     }
 }
 
@@ -96,10 +164,6 @@ export function loadWatchHistory() {
             card.appendChild(info);
 
             card.addEventListener('click', () => {
-                // To resume, we need to play the episode. 
-                // We should probably seek to currentTime after load, but playEpisode doesn't take start time.
-                // It's okay, user can seek. Or we can improve playEpisode later.
-                // Actually, if we play, history will update.
                 playEpisode(item.id, item.title, item.episode, item.thumbnail);
             });
 
@@ -118,12 +182,6 @@ function injectContinueWatching() {
         if (history.length === 0) return;
 
         // Get most recent
-        const lastWatched = history[0]; // Assuming 0 is newest. If not, sort by timestamp?
-        // Usually we push to end? or unshift? 
-        // Let's assume index 0 for now or verify sort.
-        // Actually locally stored history might not be sorted by added.
-        // Let's protect by sorting if timestamp exists.
-        // Sort DESC
         history.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
         const item = history[0];
 

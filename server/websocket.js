@@ -249,12 +249,16 @@ export function setupWebSocket(wss) {
         console.log(`✅ Room CREATED for channel ${safeChannelId}, host: ${odUserId} (${safeUsername})`);
       } else {
         const room = rooms.get(safeChannelId);
+
+        // Clear any pending host disconnect timeout IF the returning user is the host
+        if (room.hostId === odUserId && room.hostDisconnectTimeout) {
+          console.log(`Host ${odUserId} reconnected within grace period. Cancelling transfer.`);
+          clearTimeout(room.hostDisconnectTimeout);
+          room.hostDisconnectTimeout = null;
+        }
+
         // Clean up stale connections on restart
-        if (room.hostId === odUserId && (!room.hostWs || room.hostWs.readyState !== 1)) {
-          room.hostWs = ws;
-          isHost = true;
-          console.log(`Host ${odUserId} reconnected to channel ${safeChannelId}`);
-        } else if (room.hostId === odUserId) {
+        if (room.hostId === odUserId) {
           // Host reconnected - update socket reference
           room.hostWs = ws;
           isHost = true;
@@ -394,8 +398,19 @@ export function setupWebSocket(wss) {
       if (!room) return;
 
       // Update settings
+      // Update settings - STRICT SANITIZATION
       if (message.settings) {
-        room.settings = { ...room.settings, ...message.settings };
+        // Only allow specific keys to prevent leaks
+        const allowedSettings = ['freeMode'];
+        const cleanSettings = {};
+
+        allowedSettings.forEach(key => {
+          if (message.settings[key] !== undefined) {
+            cleanSettings[key] = message.settings[key];
+          }
+        });
+
+        room.settings = { ...room.settings, ...cleanSettings };
 
         // Broadcast new settings
         broadcastToRoom(currentRoom, {
@@ -458,36 +473,80 @@ function leaveRoom(ws, channelId, odUserId) {
   if (room.hostId === odUserId) {
     // Host left - assign new host or close room
     if (room.viewers.size > 0) {
-      const [[newHostId, newHostData]] = room.viewers.entries();
-      room.hostId = newHostId;
-      room.hostWs = newHostData.ws;
-      room.viewers.delete(newHostId);
+      console.log(`Host ${odUserId} disconnected. Starting 10s grace period for reconnection...`);
 
-      // Notify new host
-      newHostData.ws.send(JSON.stringify({
-        type: 'role',
-        isHost: true,
-        hostId: newHostId,
-        currentVideo: room.currentVideo,
-        playbackState: room.playbackState,
-        viewerCount: room.viewers.size + 1,
-        settings: room.settings
-      }));
+      // Clear existing timeout if any (shouldn't happen but safety first)
+      if (room.hostDisconnectTimeout) clearTimeout(room.hostDisconnectTimeout);
 
-      // Notify others
-      broadcastToRoom(channelId, {
-        type: 'host-changed',
-        newHostId,
-        viewerCount: room.viewers.size + 1,
-      });
+      // Set grace period
+      room.hostDisconnectTimeout = setTimeout(() => {
+        console.log(`Grace period expired for Host ${odUserId}. Transferring host...`);
+        room.hostDisconnectTimeout = null;
 
-      console.log(`Host left, new host: ${newHostId}`);
+        // Re-fetch room to ensure state (though obj ref should be valid, viewers might have changed)
+        if (!rooms.has(channelId)) return;
+
+        // Re-check viewers existence
+        if (room.viewers.size === 0) {
+          rooms.delete(channelId);
+          console.log(`Room ${channelId} closed (no viewers left after grace period)`);
+          saveRooms();
+          return;
+        }
+
+        let newHostId = null;
+        let newHostData = null;
+
+        // Robustly find a valid connected viewer (readyState === 1)
+        for (const [vid, vdata] of room.viewers.entries()) {
+          if (vdata.ws && vdata.ws.readyState === 1) {
+            newHostId = vid;
+            newHostData = vdata;
+            break;
+          }
+        }
+
+        if (newHostId && newHostData) {
+          room.hostId = newHostId;
+          room.hostWs = newHostData.ws;
+          room.viewers.delete(newHostId);
+
+          // Notify new host
+          newHostData.ws.send(JSON.stringify({
+            type: 'role',
+            isHost: true,
+            hostId: newHostId,
+            currentVideo: room.currentVideo,
+            playbackState: room.playbackState,
+            viewerCount: room.viewers.size + 1,
+            settings: room.settings
+          }));
+
+          // Notify others
+          broadcastToRoom(channelId, {
+            type: 'host-changed',
+            newHostId,
+            viewerCount: room.viewers.size + 1,
+          });
+
+          console.log(`Host left, new host assigned: ${newHostId}`);
+          saveRooms();
+        } else {
+          // No valid viewers found to take over
+          rooms.delete(channelId);
+          console.log(`Room ${channelId} closed (no valid viewers for host transfer)`);
+          saveRooms();
+        }
+      }, 10000); // 10 Seconds Grace Period
+
     } else {
-      // No viewers, close room
+      // No viewers at all, close room
+      // If host leaves and nobody else is there, maybe keep room alive for a bit too? 
+      // Nah, if empty, close it. User can re-create.
       rooms.delete(channelId);
       console.log(`Room ${channelId} closed`);
+      saveRooms();
     }
-    saveRooms();
   } else {
     // Viewer left
     room.viewers.delete(odUserId);
@@ -497,6 +556,7 @@ function leaveRoom(ws, channelId, odUserId) {
       viewerCount: room.viewers.size + 1,
     });
     console.log(`Viewer ${odUserId} left channel ${channelId}`);
+    saveRooms();
   }
 }
 

@@ -189,6 +189,7 @@ export async function playEpisode(episodeId, title, episode, thumbnail) {
                 sources: allSources,
             };
 
+
             if (!state.isDub && allSubtitles.length > 0) {
                 // Robust English detection
                 const findEnglish = (subs) => subs.find(s => s.lang?.toLowerCase().includes('english') || s.lang?.toLowerCase() === 'en' || s.lang?.toLowerCase() === 'eng');
@@ -198,12 +199,57 @@ export async function playEpisode(episodeId, title, episode, thumbnail) {
                 }
             }
 
+            // Check history for resume
+            let startTime = 0;
+            try {
+                const history = JSON.parse(localStorage.getItem('watchHistory') || '[]');
+                console.log('Resume Debug - History loaded:', history.length, 'entries');
+                console.log('Resume Debug - Looking for ID:', episodeId);
+
+                const entry = history.find(h => h.id === episodeId);
+                if (entry) {
+                    console.log('Resume Debug - Found entry:', entry);
+                } else {
+                    console.log('Resume Debug - No entry found for this episode.');
+                }
+
+                // Resume logic:
+                // 1. Must satisfy minimum time (5s)
+                // 2. If duration exists, must not be near end (< 95%)
+                if (entry && entry.currentTime > 5) {
+                    const isNearEnd = entry.duration && (entry.currentTime > entry.duration * 0.95);
+                    if (!isNearEnd) {
+                        startTime = entry.currentTime;
+                        console.log('Resume Debug - Resuming enabled. Start time:', startTime);
+                        // Helper to format time for message
+                        const formatTime = (time) => {
+                            const m = Math.floor(time / 60);
+                            const s = Math.floor(time % 60);
+                            return `${m}:${s.toString().padStart(2, '0')}`;
+                        };
+                        addChatMessage({ system: true, content: `Resuming from ${formatTime(startTime)}` });
+                    } else {
+                        console.log('Resume Debug - Skipped: Near end of video');
+                    }
+                } else {
+                    console.log('Resume Debug - Skipped: Time too short or entry missing');
+                }
+            } catch (e) {
+                console.error('Failed to check resume time:', e);
+            }
+
+            const playbackState = {
+                playing: true,
+                currentTime: startTime
+            };
+
             sendWsMessage({
                 type: 'load-video',
                 video: videoData,
+                playbackState: playbackState
             });
 
-            loadVideo(videoData, { playing: false, currentTime: 0 });
+            loadVideo(videoData, playbackState);
             elements.videoLoadingOverlay.classList.add('hidden');
 
             populateCaptionMenu(allSubtitles);
@@ -233,7 +279,38 @@ export async function playEpisode(episodeId, title, episode, thumbnail) {
     }
 }
 
+// Sync loop for host
+let syncInterval = null;
+
+function startSyncLoop() {
+    if (syncInterval) clearInterval(syncInterval);
+    if (!state.isHost) return;
+
+    syncInterval = setInterval(() => {
+        if (!state.currentVideo || !elements.videoPlayer) return;
+
+        const video = elements.videoPlayer;
+        const msg = {
+            type: 'sync',
+            currentTime: video.currentTime,
+            playing: !video.paused,
+            episodeId: state.currentVideo.episodeId,
+            playbackRate: video.playbackRate
+        };
+        console.log('Sending Sync:', msg.currentTime.toFixed(2));
+        sendWsMessage(msg);
+    }, 2000); // Sync every 2 seconds
+}
+
+function stopSyncLoop() {
+    if (syncInterval) {
+        clearInterval(syncInterval);
+        syncInterval = null;
+    }
+}
+
 export function loadVideo(video, playbackState) {
+    stopSyncLoop(); // Stop any existing loop
     if (!video || !video.url) {
         console.error('loadVideo called with invalid video data:', video);
         return;
@@ -273,19 +350,34 @@ export function loadVideo(video, playbackState) {
     const videoElement = elements.videoPlayer;
 
     if (Hls.isSupported()) {
-        state.hls = new Hls({ enableCEA708Captions: true });
+        const hlsConfig = {
+            enableCEA708Captions: true,
+        };
+        // Use startPosition for more robust seek
+        if (playbackState && playbackState.currentTime > 0) {
+            console.log('Resume Debug - HLS configuring startPosition:', playbackState.currentTime);
+            hlsConfig.startPosition = playbackState.currentTime;
+        } else {
+            console.log('Resume Debug - No playbackState time found for HLS config');
+        }
+
+        state.hls = new Hls(hlsConfig);
         state.hls.loadSource(video.url);
         state.hls.attachMedia(videoElement);
 
         state.hls.on(Hls.Events.MANIFEST_PARSED, () => {
             if (playbackState && playbackState.playing) {
-                videoElement.currentTime = playbackState.currentTime;
+                // Secondary seek in case startPosition was ignored or we need to ensure play
+                if (Math.abs(videoElement.currentTime - playbackState.currentTime) > 1) {
+                    videoElement.currentTime = playbackState.currentTime;
+                }
                 videoElement.play().catch(() => { });
                 updatePlayPauseIcon(true);
             }
             if (state.hls && state.hls.levels && state.hls.levels.length > 0) {
                 populateQualityMenuHls(state.hls.levels);
             }
+            if (state.isHost) startSyncLoop(); // Start syncing once metadata loaded
         });
     } else if (videoElement.canPlayType('application/vnd.apple.mpegurl')) {
         videoElement.src = video.url;
@@ -295,7 +387,8 @@ export function loadVideo(video, playbackState) {
                 videoElement.play().catch(() => { });
                 updatePlayPauseIcon(true);
             }
-        });
+            if (state.isHost) startSyncLoop(); // Start syncing once metadata loaded
+        }, { once: true });
     }
 
     // Auto-Next Listener
@@ -723,6 +816,8 @@ function saveToHistory() {
     if (now - lastHistorySave < 5000) return; // Throttle 5s
     lastHistorySave = now;
 
+    console.log('Resume Debug - Saving history for:', state.currentVideo.episodeId, 'Time:', elements.videoPlayer.currentTime);
+
     try {
         const history = JSON.parse(localStorage.getItem('watchHistory') || '[]');
         const newItem = {
@@ -801,6 +896,7 @@ export function handleSync(message) {
     if (!video.duration || !isFinite(video.duration)) return;
 
     const timeDiff = Math.abs(video.currentTime - message.currentTime);
+    console.log(`Sync Processing: Server=${message.currentTime.toFixed(2)} Client=${video.currentTime.toFixed(2)} Diff=${timeDiff.toFixed(2)}`);
 
     if (timeDiff > 2) {
         showSyncIndicator();

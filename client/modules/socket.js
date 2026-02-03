@@ -92,7 +92,19 @@ function handleWebSocketMessage(message) {
             if (message.video) {
                 // Viewers need to fetch their own fresh stream URL to avoid session/token issues
                 if (!state.isHost && message.video.episodeId) {
-                    fetchAndLoadVideoForViewer(message.video, message.playbackState);
+                    // Prevent redundant fetch if already watching this episode
+                    if (state.currentVideo && state.currentVideo.episodeId === message.video.episodeId) {
+                        console.log('Already watching this episode, syncing state instead of reloading stream.');
+                        if (message.playbackState) {
+                            handleSync({
+                                type: 'sync',
+                                ...message.playbackState,
+                                episodeId: message.video.episodeId
+                            });
+                        }
+                    } else {
+                        fetchAndLoadVideoForViewer(message.video, message.playbackState);
+                    }
                 } else {
                     // Host already loaded the video, or no episodeId for re-fetch
                     loadVideo(message.video, message.playbackState);
